@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- PDF: pages built as mixed raster content (a colour background image with
+  bilevel `/ImageMask` stencils painted over it in their fill colour, as PDF
+  compressors write scanned QR bills) are read: the region under each such
+  stencil is composited from all layers and yielded as an extra image
+  (`info[:composite]`). A code split between a blurry JPEG background and a
+  near-white CCITT G4 stencil was not found.
+
 ## [0.0.3] - 2026-10-16
 
 - **Breaking:** a `String` input is always a file path, never image data;

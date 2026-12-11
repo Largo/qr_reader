@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- PDF: pages built as mixed raster content (a colour background image with
+  bilevel `/ImageMask` stencils painted over it in their fill colour, as PDF
+  compressors write scanned QR bills) are read: the region under each such
+  stencil is composited from all layers and yielded as an extra image
+  (`info[:composite]`). A code split between a blurry JPEG background and a
+  near-white CCITT G4 stencil was not found.
+
 ## [0.0.2] - 2026-10-13
 
 - JPEG 2000: pure-Ruby decoder for all of Part 1 (`Formats::JPEG2000`), used

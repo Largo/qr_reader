@@ -40,6 +40,12 @@ module QrReader
     # at its true size; 1.0 when unknown), +info[:dpi]+ its resolution on
     # the page ([x, y], nil when unknown).
     #
+    # Stencil masks (/ImageMask) drawn over other images (mixed raster
+    # content: a colour background plus bilevel masks painted in their
+    # fill colour) also get composites: the page region under each such
+    # mask rendered from all images that reach into it, yielded after the
+    # page's images with +info[:composite]+ true (see pdf/composite.rb).
+    #
     # With +raw_jpeg: true+, DCT images whose luminance is exactly what
     # JPEG.decode makes of their data (1 or 3 components with the default
     # /Decode, or Adobe CMYK with an inverting one) are not decoded: the
@@ -83,9 +89,10 @@ module QrReader
       # for documents without usable pages, a lone image stream.
       Page = Struct.new(:dict, :resources, :orphan)
       # An image found on a page: an image XObject (+stream+) or an inline
-      # image (+data+), with the resources that apply to it and the
-      # current transformation matrix it was drawn with.
-      ImageSource = Struct.new(:dict, :stream, :data, :resources, :name, :ctm)
+      # image (+data+), with the resources that apply to it, the current
+      # transformation matrix it was drawn with and the luminance of the
+      # fill colour then (the paint of stencil masks; nil when unknown).
+      ImageSource = Struct.new(:dict, :stream, :data, :resources, :name, :ctm, :fill)
       # A DCT image handed over undecoded (each_image with raw_jpeg: true):
       # the JPEG data and its frame size.
       RawJpeg = Struct.new(:data, :width, :height)
@@ -134,8 +141,12 @@ module QrReader
           pages.each_with_index do |page, index|
             band = nil # the latest image, held back in case the next one continues it
             paths = PathCollector.new(document, page.resources) if vector
-            sources(document, page, failures, paths).each do |source|
+            list = sources(document, page, failures, paths)
+            # Decoded images, kept for compositing when the page has stencil masks.
+            drawn = list.any? { |source| document.resolve(source.dict[:ImageMask]) == true } ? [] : nil
+            list.each do |source|
               part = decode(document, source, failures, raw_jpeg) or next
+              drawn << [source, part] if drawn
               next if band&.join(part, source.ctm)
 
               if band && (image = band.image)
@@ -147,6 +158,12 @@ module QrReader
             if band && (image = band.image)
               count += 1
               yield image, band.info(index, image)
+            end
+            if drawn && drawn.size > 1
+              Compositor.each(document, drawn, failures) do |image, info|
+                count += 1
+                yield image, { page: index }.merge!(info)
+              end
             end
             next unless paths
 
@@ -2074,10 +2091,15 @@ module QrReader
         EI_AFTER_SPACE = %r{[\x00\t\n\f\r ]EI(?![^\x00\t\n\f\r ()<>\[\]{}/%])}
         TEXTUAL = /\A[\t\n\r\x20-\x7E]*\z/
         STRING_SPECIAL = /[()\\]/
+        # Fill colour operators, followed for the paint of stencil masks.
+        FILL_COLOR_OPERATORS = %w[g rg k cs sc scn].to_h { |op| [op, true] }.freeze
 
         def initialize(doc, paths = nil)
           @doc = doc
           @paths = paths
+          # The graphics state (colours) is kept by the path collector;
+          # without one, a collector serves for the fill colour only.
+          @colors = paths || PathCollector.new(doc, nil)
           @images = []
           @seen = {}
           @forms = {}
@@ -2143,10 +2165,10 @@ module QrReader
               when "cm" then ctm = multiply(operands.last(6).map(&:to_f), ctm) if operands.size >= 6
               when "q"
                 stack << ctm if stack.size < MAX_STACK
-                @paths&.save
+                @colors.save
               when "Q"
                 ctm = stack.pop || ctm
-                @paths&.restore
+                @colors.restore
               when "Do" then draw(operands.last, resources, ctm, depth)
               when "BI" then inline_image(s, data, resources, ctm)
               else
@@ -2156,6 +2178,8 @@ module QrReader
                   elsif TEXT_OPERATORS[token]
                     text_operator(token, operands, ctm, resources, depth)
                   end
+                elsif FILL_COLOR_OPERATORS[token]
+                  @colors.operator(token, operands, ctm, resources)
                 end
               end
               operands.clear
@@ -2209,7 +2233,7 @@ module QrReader
             return if @seen[key] || @in_glyph&.positive?
 
             @seen[key] = true
-            @images << ImageSource.new(dict, stream, nil, resources, name.to_s, ctm)
+            @images << ImageSource.new(dict, stream, nil, resources, name.to_s, ctm, @colors.state.fill_luma)
           elsif subtype == :Form || subtype.nil?
             return if depth >= MAX_FORM_DEPTH || @forms[key]
 
@@ -2218,9 +2242,9 @@ module QrReader
             matrix = @doc.resolve(dict[:Matrix])
             matrix = matrix.map { |v| Util.number(@doc.resolve(v)) || 0.0 } if matrix.is_a?(Array) && matrix.size == 6
             ctm = multiply(matrix, ctm) if matrix.is_a?(Array) && matrix.size == 6
-            @paths&.save
+            @colors.save
             scan(content, dict.key?(:Resources) ? dict[:Resources] : resources, ctm, depth + 1)
-            @paths&.restore
+            @colors.restore
           end
         end
 
@@ -2244,7 +2268,8 @@ module QrReader
           s.pos = after
           return if @in_glyph&.positive?
 
-          @images << ImageSource.new(dict, nil, data.byteslice(start, stop - start), resources, nil, ctm)
+          @images << ImageSource.new(dict, nil, data.byteslice(start, stop - start), resources, nil, ctm,
+                                     @colors.state.fill_luma)
         rescue ParseError
           s.skip_until(EI) || s.terminate
         end
@@ -3072,3 +3097,4 @@ require_relative "pdf/font_programs"
 require_relative "pdf/fonts"
 require_relative "pdf/text"
 require_relative "pdf/vector"
+require_relative "pdf/composite"
